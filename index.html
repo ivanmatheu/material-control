@@ -335,10 +335,11 @@
       grid.innerHTML = '';
 
       let totalPctSum = 0;
+      let totalPctCount = 0;
 
       data.forEach(item => {
-        const pct = item.total > 0 ? Math.min(Math.round((item.done / item.total) * 100), 100) : 0;
-        totalPctSum += pct;
+        const pct = item.total == null ? null : (item.total > 0 ? Math.min(Math.round((item.done / item.total) * 100), 100) : 0);
+        if (pct !== null) { totalPctSum += pct; totalPctCount++; }
 
         const card = document.createElement('div');
         card.className = `material-card ${item.hasDetail ? 'clickable' : ''}`;
@@ -348,7 +349,7 @@
         }
 
         const formattedDone = typeof item.done === 'number' ? item.done.toLocaleString() : item.done;
-        const formattedTotal = typeof item.total === 'number' ? item.total.toLocaleString() : item.total;
+        const formattedTotal = item.total == null ? 'N/A' : (typeof item.total === 'number' ? item.total.toLocaleString() : item.total);
         const subText = item.subUnit ? ` = ${item.subUnit}` : '';
 
         card.innerHTML = `
@@ -363,10 +364,10 @@
           <div class="progress-container">
             <div class="progress-header">
               <span>Progress</span>
-              <span>${pct}%</span>
+              <span>${pct == null ? 'N/A' : pct + '%'}</span>
             </div>
             <div class="progress-bar">
-              <div class="progress-fill ${getProgressColorClass(pct)}" style="width: ${pct}%"></div>
+              <div class="progress-fill ${getProgressColorClass(pct)}" style="width: ${pct ?? 0}%"></div>
             </div>
           </div>
         `;
@@ -378,9 +379,9 @@
       }
 
       document.getElementById('totalItems').textContent = data.length.toLocaleString('en-US');
-      document.getElementById('avgProgress').textContent = data.length > 0
-        ? Math.round(totalPctSum / data.length) + '%'
-        : '0%';
+      document.getElementById('avgProgress').textContent = totalPctCount > 0
+        ? Math.round(totalPctSum / totalPctCount) + '%'
+        : 'N/A';
       document.getElementById('resultCount').textContent = `${data.length.toLocaleString('en-US')} ${data.length === 1 ? 'item' : 'items'}`;
     };
 
@@ -403,7 +404,7 @@
       document.getElementById('modalItemTitle').textContent = `${item.category} - ${item.name}`;
       
       const formattedDone = typeof item.done === 'number' ? item.done.toLocaleString() : item.done;
-      const formattedTotal = typeof item.total === 'number' ? item.total.toLocaleString() : item.total;
+      const formattedTotal = item.total == null ? 'N/A' : (typeof item.total === 'number' ? item.total.toLocaleString() : item.total);
       
       document.getElementById('modalItemSub').textContent = `Total Progress: ${formattedDone} of ${formattedTotal} ${item.unit}${item.subUnit ? ' = ' + item.subUnit : ''}`;
 
@@ -425,12 +426,66 @@
       total == null
         ? `${formatMetricNumber(value)} m`
         : `${formatMetricNumber(value)} of ${formatMetricNumber(total)} m`;
-    // Read optional numeric values from data.json without converting empty cells to zero.
+    // Parse Excel/JSON values without silently treating blank cells as zero.
+    // Handles numeric values and common Indonesian/English thousand/decimal separators.
     const parseOptionalNumber = (value) => {
-      if (value == null || String(value).trim() === '') return null;
-      const parsed = Number(String(value).replace(/,/g, '').trim());
+      if (value == null) return null;
+      if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+
+      let text = String(value).trim();
+      if (!text || /^[-–—]$/.test(text)) return null;
+      text = text.replace(/\s+/g, '');
+
+      const comma = text.lastIndexOf(',');
+      const dot = text.lastIndexOf('.');
+      if (comma >= 0 && dot >= 0) {
+        // The last separator is treated as the decimal separator.
+        if (comma > dot) text = text.replace(/\./g, '').replace(',', '.');
+        else text = text.replace(/,/g, '');
+      } else if (comma >= 0) {
+        const decimals = text.length - comma - 1;
+        text = decimals === 3 ? text.replace(/,/g, '') : text.replace(',', '.');
+      } else if ((text.match(/\./g) || []).length > 1) {
+        const parts = text.split('.');
+        text = parts.slice(0, -1).join('') + '.' + parts[parts.length - 1];
+      }
+
+      const parsed = Number(text);
       return Number.isFinite(parsed) ? parsed : null;
     };
+
+    // Grand totals should normally come from the total column. If that cell is
+    // blank/zero while Stock Yard totals contain quantities, use SY1 + SY2.
+    // This prevents a missing Excel cell from appearing as a misleading "of 0".
+    const resolveQuantityTotal = (grandTotalCell, sy1Cell, sy2Cell) => {
+      const grandTotal = parseOptionalNumber(grandTotalCell);
+      const sy1Total = parseOptionalNumber(sy1Cell);
+      const sy2Total = parseOptionalNumber(sy2Cell);
+      const yardValues = [sy1Total, sy2Total].filter(value => value !== null);
+      const yardTotal = yardValues.length
+        ? yardValues.reduce((sum, value) => sum + value, 0)
+        : null;
+
+      if (grandTotal !== null && grandTotal > 0) return grandTotal;
+      if (yardTotal !== null && yardTotal > 0) return yardTotal;
+      return grandTotal !== null ? grandTotal : yardTotal;
+    };
+
+    // Use the yard outgoing sum only when the grand outgoing cell is missing/zero.
+    const resolveOutgoingTotal = (grandDoneCell, sy1OutCell, sy2OutCell) => {
+      const grandDone = parseOptionalNumber(grandDoneCell);
+      const sy1Out = parseOptionalNumber(sy1OutCell);
+      const sy2Out = parseOptionalNumber(sy2OutCell);
+      const yardValues = [sy1Out, sy2Out].filter(value => value !== null);
+      const yardDone = yardValues.length
+        ? yardValues.reduce((sum, value) => sum + value, 0)
+        : null;
+
+      if (grandDone !== null && grandDone > 0) return grandDone;
+      if (yardDone !== null && yardDone > 0) return yardDone;
+      return grandDone !== null ? grandDone : (yardDone !== null ? yardDone : 0);
+    };
+
     const calculatePercentage = (value, total) =>
       total == null ? null : (Number(total) > 0 ? ((Number(value || 0) / Number(total)) * 100).toFixed(1) : '0.0');
 
@@ -561,7 +616,7 @@
       document.getElementById('modalItemTitle').textContent = `${currentModalItem.category} - ${currentModalItem.name}`;
       
       const formattedDone = typeof currentModalItem.done === 'number' ? currentModalItem.done.toLocaleString() : currentModalItem.done;
-      const formattedTotal = typeof currentModalItem.total === 'number' ? currentModalItem.total.toLocaleString() : currentModalItem.total;
+      const formattedTotal = currentModalItem.total == null ? 'N/A' : (typeof currentModalItem.total === 'number' ? currentModalItem.total.toLocaleString() : currentModalItem.total);
       
       document.getElementById('modalItemSub').textContent = `Total Progress: ${formattedDone} of ${formattedTotal} ${currentModalItem.unit}${currentModalItem.subUnit ? ' = ' + currentModalItem.subUnit : ''}`;
       
@@ -786,7 +841,7 @@
 
        To add a NEW LBCV group, update BOTH LBCV group-number patterns marked
        in this file: (1) `groupMatch` below, and (2) `steelGroupHeader` inside
-       parseAndLoadJSON. Then add that group's Column/Rafter/Girder numbers.
+       parseAndLoadJSON. Then add that group's exact Column/Rafter/Girder/Gutter/Purlin numbers.
        ===================================================================== */
     // >>> EDIT ALLOW-LIST HERE: master item-matching rules start here <<<
     // The PDF defines the visible item list only. Values are always read live from data.json.
@@ -894,16 +949,16 @@
       if (/U\s*[- ]?DITCH/i.test(upper))
         return { category: 'U-Ditch', displayName: 'U-Ditch' };
 
-      // >>> EDIT ALLOW-LIST HERE: STEEL STRUCTURE — Columns, Rafters, Girders <<<
-      // Steel Structure: allow only the exact LBCV components listed in progress.pdf.
-      // Keep the parent LBCV group in every display name because CL/RGY/GX IDs repeat.
+      // >>> EDIT ALLOW-LIST HERE: STEEL STRUCTURE — Columns, Rafters, Girders, Gutter & Purlin <<<
+      // Allow only the exact LBCV components listed in the latest progress.pdf.
+      // Include the parent LBCV group in each display name because component IDs repeat.
       if (groupMatch) {
         const groupNo = groupMatch[1];
 
         const columnMatch = upper.match(/\bCL\s*[- ]?\s*(\d{1,2})\b/i);
         if (columnMatch) {
           const clNo = Number(columnMatch[1]);
-          // >>> EDIT ALLOW-LIST HERE: Column CL numbers per LBCV group <<<
+          // Progress PDF: LBCV 2 & 7 = CL-1..6; LBCV 6 & 12 = CL-1..3.
           const allowedColumns = (groupNo === '6' || groupNo === '12')
             ? [1, 2, 3]
             : [1, 2, 3, 4, 5, 6];
@@ -918,9 +973,9 @@
         const rafterMatch = upper.match(/\bRGY1\s*[- ]?\s*(\d{1,2})\b/i);
         if (rafterMatch) {
           const rafterNo = Number(rafterMatch[1]);
-          // >>> EDIT ALLOW-LIST HERE: Rafter RGY1 numbers per LBCV group <<<
+          // Progress PDF: RGY1-1 through RGY1-10 are listed for LBCV 2 and 7.
           const allowedRafters = {
-            '2': [2, 3, 4, 7],
+            '2': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             '7': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
           };
           if ((allowedRafters[groupNo] || []).includes(rafterNo)) {
@@ -931,18 +986,45 @@
           }
         }
 
-        const girderMatch = upper.match(/\bGX1\s*[- ]?\s*(\d{1,2})\b/i);
+        const girderMatch = upper.match(/\bGX([12])\s*[- ]?\s*(\d{1,2})\b/i);
         if (girderMatch) {
-          const girderNo = Number(girderMatch[1]);
-          // >>> EDIT ALLOW-LIST HERE: Girder GX1 numbers per LBCV group <<<
+          const girderSeries = `GX${girderMatch[1]}`;
+          const girderNo = Number(girderMatch[2]);
+          // Progress PDF: exact GX1/GX2 numbers allowed for each LBCV group.
           const allowedGirders = {
-            '2': [2, 3, 5, 6],
-            '7': [2, 3, 5, 6]
+            '2':  { GX1: [1, 2, 3, 4, 5, 6] },
+            '6':  { GX2: [3] },
+            '7':  { GX1: [1, 2, 3, 4, 5, 6], GX2: [3, 4] },
+            '12': { GX1: [3], GX2: [3] }
           };
-          if ((allowedGirders[groupNo] || []).includes(girderNo)) {
+          if ((allowedGirders[groupNo]?.[girderSeries] || []).includes(girderNo)) {
             return {
               category: 'Steel Structure',
-              displayName: `LBCV ${groupNo} — Girder GX1-${girderNo}`
+              displayName: `LBCV ${groupNo} — Girder ${girderSeries}-${girderNo}`
+            };
+          }
+        }
+
+        const gutterMatch = upper.match(/\bGS1\s*[- ]?\s*(\d{1,2})\b/i);
+        if (gutterMatch) {
+          const gutterNo = Number(gutterMatch[1]);
+          // Progress PDF: only Gutter GS1-3 under LBCV 2.
+          if (groupNo === '2' && gutterNo === 3) {
+            return {
+              category: 'Steel Structure',
+              displayName: `LBCV ${groupNo} — Gutter GS1-${gutterNo}`
+            };
+          }
+        }
+
+        const purlinMatch = upper.match(/\bPR1\s*[- ]?\s*(\d{1,2})\b/i);
+        if (purlinMatch) {
+          const purlinNo = Number(purlinMatch[1]);
+          // Progress PDF: only Purlin PR1-2 under LBCV 12.
+          if (groupNo === '12' && purlinNo === 2) {
+            return {
+              category: 'Steel Structure',
+              displayName: `LBCV ${groupNo} — Purlin PR1-${purlinNo}`
             };
           }
         }
@@ -1021,17 +1103,17 @@
 
           if (allowed.type === 'longPipe' || allowed.type === 'hotBend') {
             if (currentSection !== 'outdoor') return;
-            const totalQty = parseFloat(row['Unnamed: 16']) || 0;
-            const doneQty = parseFloat(row['Unnamed: 18']) || 0;
-            const doneLen = parseFloat(row['Unnamed: 19']) || 0;
             // Outdoor layout: yard totals (quantity / length) precede yard outgoing (quantity / length).
             const sy1TotalQty = parseOptionalNumber(row['Unnamed: 4']);
             const sy1TotalLenRaw = parseOptionalNumber(row['Unnamed: 5']);
-            const sy1Out = parseFloat(row['Unnamed: 6']) || 0;
+            const sy1Out = parseOptionalNumber(row['Unnamed: 6']) ?? 0;
             const sy1LenRaw = parseOptionalNumber(row['Unnamed: 7']);
             const sy2TotalQty = parseOptionalNumber(row['Unnamed: 10']);
             const sy2TotalLenRaw = parseOptionalNumber(row['Unnamed: 11']);
-            const sy2Out = parseFloat(row['Unnamed: 12']) || 0;
+            const sy2Out = parseOptionalNumber(row['Unnamed: 12']) ?? 0;
+            const totalQty = resolveQuantityTotal(row['Unnamed: 16'], row['Unnamed: 4'], row['Unnamed: 10']);
+            const doneQty = resolveOutgoingTotal(row['Unnamed: 18'], row['Unnamed: 6'], row['Unnamed: 12']);
+            const doneLen = parseOptionalNumber(row['Unnamed: 19']) ?? 0;
             const sy2LenRaw = parseOptionalNumber(row['Unnamed: 13']);
             const remark = row['Unnamed: 22'] || '';
 
@@ -1045,13 +1127,13 @@
           }
 
           if (currentSection === 'enclosed') {
-            const total = parseFloat(row['Unnamed: 10']) || 0;
-            const done = parseFloat(row['Unnamed: 11']) || 0;
             // Enclosed-warehouse layout: read each SY total separately from its outgoing quantity.
             const sy1TotalQty = parseOptionalNumber(row['Unnamed: 4']);
-            const sy1Out = parseFloat(row['Unnamed: 5']) || 0;
+            const sy1Out = parseOptionalNumber(row['Unnamed: 5']) ?? 0;
             const sy2TotalQty = parseOptionalNumber(row['Unnamed: 7']);
-            const sy2Out = parseFloat(row['Unnamed: 8']) || 0;
+            const sy2Out = parseOptionalNumber(row['Unnamed: 8']) ?? 0;
+            const total = resolveQuantityTotal(row['Unnamed: 10'], row['Unnamed: 4'], row['Unnamed: 7']);
+            const done = resolveOutgoingTotal(row['Unnamed: 11'], row['Unnamed: 5'], row['Unnamed: 8']);
             const remark = row['Unnamed: 13'] || '';
 
             parsedList.push({
@@ -1059,17 +1141,17 @@
               hasDetail: true, sy1TotalQty, sy1Out, sy2TotalQty, sy2Out, remark
             });
           } else if (currentSection === 'outdoor') {
-            const totalQty = parseFloat(row['Unnamed: 16']) || 0;
-            const doneQty = parseFloat(row['Unnamed: 18']) || 0;
-            const doneLen = parseFloat(row['Unnamed: 19']) || 0;
             // Outdoor layout: read each SY total quantity / length separately from its outgoing quantity / length.
             const sy1TotalQty = parseOptionalNumber(row['Unnamed: 4']);
             const sy1TotalLenRaw = parseOptionalNumber(row['Unnamed: 5']);
-            const sy1Out = parseFloat(row['Unnamed: 6']) || 0;
+            const sy1Out = parseOptionalNumber(row['Unnamed: 6']) ?? 0;
             const sy1LenRaw = parseOptionalNumber(row['Unnamed: 7']);
             const sy2TotalQty = parseOptionalNumber(row['Unnamed: 10']);
             const sy2TotalLenRaw = parseOptionalNumber(row['Unnamed: 11']);
-            const sy2Out = parseFloat(row['Unnamed: 12']) || 0;
+            const sy2Out = parseOptionalNumber(row['Unnamed: 12']) ?? 0;
+            const totalQty = resolveQuantityTotal(row['Unnamed: 16'], row['Unnamed: 4'], row['Unnamed: 10']);
+            const doneQty = resolveOutgoingTotal(row['Unnamed: 18'], row['Unnamed: 6'], row['Unnamed: 12']);
+            const doneLen = parseOptionalNumber(row['Unnamed: 19']) ?? 0;
             const sy2LenRaw = parseOptionalNumber(row['Unnamed: 13']);
             const remark = row['Unnamed: 22'] || '';
 
@@ -1088,16 +1170,18 @@
         if (pipeItems.length > 0) {
           let grandDoneQty = 0;
           let grandTotalQty = 0;
+          let hasUnknownPipeTotal = false;
           let grandDoneLen = 0;
 
           const pipeBreakdown = pipeItems.map(pipe => {
             grandDoneQty += pipe.doneQty;
-            grandTotalQty += pipe.totalQty;
+            if (pipe.totalQty == null) hasUnknownPipeTotal = true;
+            else grandTotalQty += pipe.totalQty;
             grandDoneLen += pipe.doneLen;
             return {
               label: pipe.name,
               done: pipe.doneQty.toLocaleString(),
-              total: pipe.totalQty.toLocaleString(),
+              total: pipe.totalQty == null ? 'N/A' : pipe.totalQty.toLocaleString(),
               doneRaw: pipe.doneQty,
               unit: pipe.unit,
               length: pipe.doneLen > 0 ? `${pipe.doneLen.toLocaleString()} m` : '',
@@ -1118,7 +1202,7 @@
             category: 'Long Pipes',
             name: 'Long Pipes (3LPE, CWC & Epoxy)',
             done: grandDoneQty,
-            total: grandTotalQty,
+            total: hasUnknownPipeTotal ? null : grandTotalQty,
             unit: 'Jts',
             subUnit: `${grandDoneLen.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 })} m`,
             hasDetail: true,
@@ -1131,15 +1215,17 @@
         if (hotBendItems.length > 0) {
           let grandDoneQty = 0;
           let grandTotalQty = 0;
+          let hasUnknownBendTotal = false;
           let grandDoneLen = 0;
           const hotBendBreakdown = hotBendItems.map(bend => {
             grandDoneQty += bend.doneQty;
-            grandTotalQty += bend.totalQty;
+            if (bend.totalQty == null) hasUnknownBendTotal = true;
+            else grandTotalQty += bend.totalQty;
             grandDoneLen += bend.doneLen;
             return {
               label: bend.name,
               done: bend.doneQty.toLocaleString(),
-              total: bend.totalQty.toLocaleString(),
+              total: bend.totalQty == null ? 'N/A' : bend.totalQty.toLocaleString(),
               doneRaw: bend.doneQty,
               unit: bend.unit,
               length: bend.doneLen > 0 ? `${bend.doneLen.toLocaleString()} m` : '',
@@ -1160,7 +1246,7 @@
             category: 'Hot Induction Bend',
             name: 'Hot Induction Bend, Coated',
             done: grandDoneQty,
-            total: grandTotalQty,
+            total: hasUnknownBendTotal ? null : grandTotalQty,
             unit: hotBendItems[0]?.unit || 'Jts',
             subUnit: grandDoneLen > 0
               ? `${grandDoneLen.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 })} m`
